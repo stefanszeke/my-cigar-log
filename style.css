@@ -534,7 +534,6 @@ textarea:focus {
   opacity: 1;
   transform: translateY(0);
 }
-
 .card-body {
   padding: 0.9rem;
 }
@@ -2287,4 +2286,56 @@ fieldset,
   justify-content: space-between;
   gap: 12px;
   padding: 0.15rem 0;
+}
+
+/* Photo loading states. Kept last so they win over the white .thumb backgrounds above. */
+.thumb.photo-pending,
+.thumb.photo-loading,
+.detail-main-img.photo-pending,
+.detail-main-img.photo-loading,
+.detail-thumb.is-pending {
+  background: linear-gradient(
+    100deg,
+    var(--surface-soft) 30%,
+    var(--surface) 50%,
+    var(--surface-soft) 70%
+  );
+  background-size: 300% 100%;
+  animation: photo-shimmer 1.3s ease-in-out infinite;
+}
+@keyframes photo-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .thumb.photo-pending,
+  .thumb.photo-loading,
+  .detail-main-img.photo-pending,
+  .detail-main-img.photo-loading,
+  .detail-thumb.is-pending {
+    animation: none;
+  }
+}
+.thumb.photo-failed,
+.detail-main-img.photo-failed,
+.detail-thumb.is-failed {
+  background: var(--surface-soft);
+}
+.photo-retry-btn {
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  font-weight: 700;
+  padding: 0.35rem 0.75rem;
+}
+.photo-retry-btn:hover,
+.photo-retry-btn:focus-visible {
+  color: var(--accent-dark);
+  border-color: var(--accent);
 }

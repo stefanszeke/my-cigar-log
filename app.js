@@ -27,6 +27,16 @@ let galleryPhotos = [];
 let galleryLoaded = false;
 let galleryLoading = false;
 
+// Signed URLs for private cigar photos, created in batches and reused until they expire.
+const SIGNED_URL_TTL_SECONDS = 60 * 60 * 24;
+const SIGN_BATCH_SIZE = 100;
+const SIGN_RETRY_DELAYS_MS = [600, 1800];
+const MAX_IMAGE_RELOADS = 2;
+const signedUrlCache = new Map(); // imagePath -> { url, expiresAt }
+const signingPaths = new Map(); // imagePath -> Promise while a request is in flight
+const failedPhotoPaths = new Set(); // imagePaths that could not be signed after retries
+const imageReloads = new Map(); // imagePath -> times re-signed after the <img> failed to load
+
 const els = {
   results: document.getElementById('results'),
   empty: document.getElementById('empty'),
@@ -317,7 +327,7 @@ async function findAutoImages(name) {
 }
 
 function photoSrc(photo = {}) {
-  return photo.signedUrl || photo.dataUrl || photo.src || '';
+  return cachedSignedUrl(photo.imagePath) || photo.signedUrl || photo.dataUrl || photo.src || '';
 }
 
 function sortPhotos(photos = []) {
@@ -332,33 +342,23 @@ function getProfilePhoto(cigar = {}) {
   return photos.find((photo) => photo.isProfile) || photos[0] || null;
 }
 
-async function resolvePhotos(cigar) {
-  const photos = [];
+// Builds the photo list from data only. Signed URLs are fetched separately (signPaths),
+// so a failed request never removes a photo or promotes another one to profile.
+async function resolvePhotos(cigar, { cloud = false } = {}) {
+  const photos = (cigar.photos || [])
+    .filter((photo) => (cloud ? photo.imagePath || photo.dataUrl || photo.src : photoSrc(photo)))
+    .map((photo) => ({ ...photo }));
 
-  for (const photo of cigar.photos || []) {
-    const resolved = { ...photo };
-    if (resolved.imagePath && !resolved.signedUrl) {
-      resolved.signedUrl = await signedImageUrl(resolved.imagePath);
-    }
-    resolved.src = photoSrc(resolved);
-    if (resolved.src) photos.push(resolved);
-  }
-
-  if (!photos.length && cigar.imagePath) {
-    const signedUrl = await signedImageUrl(cigar.imagePath);
-    if (signedUrl) {
-      photos.push({
-        id: `legacy-${cigar.id}`,
-        cigarId: cigar.id,
-        ownerId: cigar.ownerId,
-        imagePath: cigar.imagePath,
-        signedUrl,
-        src: signedUrl,
-        isProfile: true,
-        sortOrder: 0,
-        legacy: true
-      });
-    }
+  if (!photos.length && cigar.imagePath && cloud) {
+    photos.push({
+      id: `legacy-${cigar.id}`,
+      cigarId: cigar.id,
+      ownerId: cigar.ownerId,
+      imagePath: cigar.imagePath,
+      isProfile: true,
+      sortOrder: 0,
+      legacy: true
+    });
   }
 
   if (!photos.length && cigar.imageData) {
@@ -385,7 +385,7 @@ async function resolvePhotos(cigar) {
     });
   }
 
-  if (!photos.length) {
+  if (!photos.length && !cloud) {
     const autoImages = await findAutoImages(cigar.name);
     autoImages.forEach((src, index) => {
       photos.push({
@@ -400,13 +400,9 @@ async function resolvePhotos(cigar) {
   }
 
   const sorted = sortPhotos(photos);
+  // Only when no photo is marked as profile in the data: use the first one.
   if (sorted.length && !sorted.some((photo) => photo.isProfile)) sorted[0].isProfile = true;
   return sorted;
-}
-
-async function resolveImages(cigar) {
-  const photos = await resolvePhotos(cigar);
-  return photos.map(photoSrc).filter(Boolean);
 }
 
 function normalizeCigar(cigar = {}, index = 0) {
@@ -705,6 +701,133 @@ async function signedImageUrl(path) {
     return '';
   }
   return data?.signedUrl || '';
+}
+
+function cachedSignedUrl(path) {
+  if (!path) return '';
+  const entry = signedUrlCache.get(path);
+  if (!entry) return '';
+  if (entry.expiresAt - Date.now() < 60 * 1000) {
+    signedUrlCache.delete(path);
+    return '';
+  }
+  return entry.url;
+}
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// One createSignedUrls request; returns the paths that did not get a URL.
+async function requestSignedUrls(paths) {
+  const { data, error } = await supabaseClient.storage
+    .from(SUPABASE_CONFIG.bucket || 'cigar-photos')
+    .createSignedUrls(paths, SIGNED_URL_TTL_SECONDS);
+  if (error) throw error;
+
+  const expiresAt = Date.now() + SIGNED_URL_TTL_SECONDS * 1000;
+  const missing = new Set(paths);
+  (data || []).forEach((item, index) => {
+    const path = item?.path || paths[index];
+    if (!item?.signedUrl || item.error) return;
+    signedUrlCache.set(path, { url: item.signedUrl, expiresAt });
+    failedPhotoPaths.delete(path);
+    missing.delete(path);
+  });
+  return [...missing];
+}
+
+async function signBatchWithRetry(paths) {
+  let remaining = paths;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      remaining = await requestSignedUrls(remaining);
+    } catch (error) {
+      console.warn('Could not create signed image URLs', error);
+    }
+    if (!remaining.length || attempt >= SIGN_RETRY_DELAYS_MS.length) break;
+    await wait(SIGN_RETRY_DELAYS_MS[attempt]);
+  }
+  remaining.forEach((path) => failedPhotoPaths.add(path));
+}
+
+// Makes sure each path has a signed URL, batching new requests and sharing in-flight ones.
+function signPaths(paths = []) {
+  if (!supabaseClient) return Promise.resolve();
+  const waits = [];
+  const missing = [];
+
+  for (const path of new Set(paths.filter(Boolean))) {
+    if (cachedSignedUrl(path)) continue;
+    if (signingPaths.has(path)) waits.push(signingPaths.get(path));
+    else missing.push(path);
+  }
+
+  for (let i = 0; i < missing.length; i += SIGN_BATCH_SIZE) {
+    const chunk = missing.slice(i, i + SIGN_BATCH_SIZE);
+    const request = signBatchWithRetry(chunk).finally(() => {
+      chunk.forEach((path) => signingPaths.delete(path));
+      refreshPhotoFrames(chunk);
+    });
+    chunk.forEach((path) => signingPaths.set(path, request));
+    waits.push(request);
+  }
+
+  return Promise.all(waits);
+}
+
+// Signs only the profile photo of every cigar; other gallery photos wait until they are needed.
+function ensureProfilePhotos() {
+  if (!supabaseClient || !currentUser) return;
+  const paths = cigars
+    .map((cigar) => getProfilePhoto(cigar)?.imagePath)
+    .filter((path) => path && !failedPhotoPaths.has(path));
+  signPaths(paths);
+}
+
+function signCigarPhotos(cigar) {
+  return signPaths((cigar?.photos || []).map((photo) => photo.imagePath));
+}
+
+// Re-renders photo frames that are still waiting for (or failed to get) one of these paths.
+function refreshPhotoFrames(paths = []) {
+  const wanted = new Set(paths);
+  document.querySelectorAll('.photo-pending[data-photo-path], .photo-failed[data-photo-path]').forEach((frame) => {
+    if (!wanted.has(frame.dataset.photoPath)) return;
+    const cigar = cigars.find((item) => item.id === frame.dataset.photoCigar);
+    if (!cigar) return;
+    frame.outerHTML = photoFrameHtml(cigar, frame.dataset.frameClass, Number(frame.dataset.galleryIndex || 0));
+  });
+}
+
+function retryPhoto(path) {
+  failedPhotoPaths.delete(path);
+  imageReloads.delete(path);
+  refreshPhotoFrames([path]);
+  signPaths([path]);
+}
+
+// A signed URL can expire or a download can fail: get a fresh URL a couple of times, then show retry.
+function handlePhotoLoadError(img) {
+  const frame = img.closest('[data-photo-path]');
+  const path = frame?.dataset.photoPath;
+  if (!frame || !path || !supabaseClient) return;
+  const cigar = cigars.find((item) => item.id === frame.dataset.photoCigar);
+  if (!cigar) return;
+
+  signedUrlCache.delete(path);
+  const reloads = (imageReloads.get(path) || 0) + 1;
+  imageReloads.set(path, reloads);
+  if (reloads > MAX_IMAGE_RELOADS) failedPhotoPaths.add(path);
+
+  frame.outerHTML = photoFrameHtml(cigar, frame.dataset.frameClass, Number(frame.dataset.galleryIndex || 0));
+  if (!failedPhotoPaths.has(path)) signPaths([path]);
+}
+
+function clearSignedPhotoState() {
+  signedUrlCache.clear();
+  failedPhotoPaths.clear();
+  imageReloads.clear();
 }
 
 function dataUrlToBlob(dataUrl) {
@@ -1209,6 +1332,7 @@ async function signIn(event) {
 async function signOut() {
   if (!supabaseClient) return;
   await supabaseClient.auth.signOut();
+  clearSignedPhotoState();
   currentUser = null;
   currentAccess = { accessLevel: 'local', ownerId: null };
   cigars = [];
@@ -1217,14 +1341,11 @@ async function signOut() {
 }
 
 async function hydrateImages() {
+  const cloud = Boolean(supabaseClient && currentUser);
   cigars = await Promise.all(cigars.map(async (cigar, index) => {
     const normalized = normalizeCigar(cigar, index);
-    const photos = await resolvePhotos(normalized);
-    return {
-      ...normalized,
-      photos,
-      images: photos.map(photoSrc).filter(Boolean)
-    };
+    const photos = await resolvePhotos(normalized, { cloud });
+    return { ...normalized, photos };
   }));
 }
 
@@ -1340,11 +1461,30 @@ function historyBadge(cigar) {
   return `<span class="history-badge">#${escapeHtml(cigar.logOrder)}</span>`;
 }
 
+// index 0 is always the profile photo (sortPhotos puts it first). A photo that is not
+// ready yet shows a loading state; it is never replaced by a different photo.
 function photoFrameHtml(cigar, className = 'thumb', index = 0) {
-  const src = cigar.images?.[index] || cigar.images?.[0];
-  if (!src) return `<div class="${className} no-photo">No photo</div>`;
+  const photos = sortPhotos(cigar.photos || []);
+  const photo = photos[index] || photos[0];
+  if (!photo) return `<div class="${className} no-photo">No photo</div>`;
+
+  const src = photoSrc(photo);
+  const path = photo.imagePath || '';
+  const frameData = `data-photo-cigar="${escapeHtml(cigar.id)}" data-photo-path="${escapeHtml(path)}" data-frame-class="${escapeHtml(className)}" data-gallery-index="${index}"`;
+
+  if (!src) {
+    if (path && failedPhotoPaths.has(path)) {
+      return `
+        <div class="${className} photo-failed" ${frameData}>
+          <button class="photo-retry-btn" type="button" data-retry-photo="${escapeHtml(path)}">Photo unavailable · Retry</button>
+        </div>
+      `;
+    }
+    return `<div class="${className} photo-pending" ${frameData} role="img" aria-label="Loading ${escapeHtml(cigar.name)} photo"></div>`;
+  }
+
   return `
-    <button class="${className} photo-frame" type="button" data-gallery-id="${escapeHtml(cigar.id)}" data-gallery-index="${index}" aria-label="Open ${escapeHtml(cigar.name)} image gallery">
+    <button class="${className} photo-frame photo-loading" type="button" data-gallery-id="${escapeHtml(cigar.id)}" ${frameData} aria-label="Open ${escapeHtml(cigar.name)} image gallery">
       <img class="cigar-photo" src="${escapeHtml(src)}" alt="${escapeHtml(cigar.name)}" style="${imageCropStyle(cigar)}">
     </button>
   `;
@@ -1407,6 +1547,7 @@ function render() {
   els.empty.classList.toggle('hidden', appLoading || list.length > 0);
 
   els.results.innerHTML = list.map(viewMode === 'cards' ? cardHtml : listHtml).join('');
+  ensureProfilePhotos();
 }
 
 function field(label, value) {
@@ -1552,21 +1693,29 @@ function detailsCardHtml(cigar) {
   `;
 }
 
+function detailThumbsHtml(cigar, activeIndex = 0) {
+  const photos = sortPhotos(cigar.photos || []);
+  if (photos.length < 2) return '';
+  return `<div class="detail-thumbs">${photos.map((photo, i) => {
+    const src = photoSrc(photo);
+    if (!src) {
+      const failed = photo.imagePath && failedPhotoPaths.has(photo.imagePath);
+      return `<span class="detail-thumb ${failed ? 'is-failed' : 'is-pending'}" role="img" aria-label="${failed ? 'Photo unavailable' : 'Loading photo'} ${i + 1}"></span>`;
+    }
+    return `<button class="detail-thumb ${i === activeIndex ? 'active' : ''}" type="button" data-src="${escapeHtml(src)}" data-index="${i}" aria-label="Show photo ${i + 1}"><img src="${escapeHtml(src)}" alt="${escapeHtml(cigar.name)} photo ${i + 1}"></button>`;
+  }).join('')}</div>`;
+}
+
 function detailHtml(cigar) {
-  const images = cigar.images?.length ? cigar.images : [];
-  const mainImage = images[0]
+  const mainImage = cigar.photos?.length
     ? photoFrameHtml(cigar, 'detail-main-img', 0)
     : '<div class="detail-main-img no-photo">No photo yet</div>';
-
-  const thumbs = images.length > 1
-    ? `<div class="detail-thumbs">${images.map((src, i) => `<button class="detail-thumb ${i === 0 ? 'active' : ''}" type="button" data-src="${escapeHtml(src)}" data-index="${i}" aria-label="Show photo ${i + 1}"><img src="${escapeHtml(src)}" alt="${escapeHtml(cigar.name)} photo ${i + 1}"></button>`).join('')}</div>`
-    : '';
 
   return `
     <div class="detail-layout" data-id="${escapeHtml(cigar.id)}">
       <section class="detail-images">
         ${mainImage}
-        ${thumbs}
+        <div class="detail-thumbs-slot">${detailThumbsHtml(cigar)}</div>
       </section>
       <section class="detail-info">
         <div class="detail-heading">
@@ -1606,6 +1755,19 @@ function openDetail(id) {
   if (!cigar) return;
   els.detailBody.innerHTML = detailHtml(cigar);
   els.detailModal.classList.remove('hidden');
+  if (cigar.photos?.length > 1) loadDetailThumbs(id);
+}
+
+// Gallery photos are signed only when a cigar is opened, then the thumbnails are filled in.
+async function loadDetailThumbs(id) {
+  const cigar = cigars.find((item) => item.id === id);
+  if (!cigar) return;
+  await signCigarPhotos(cigar);
+  const layout = els.detailBody.querySelector('.detail-layout');
+  const slot = layout?.querySelector('.detail-thumbs-slot');
+  if (els.detailModal.classList.contains('hidden') || layout?.dataset.id !== id || !slot) return;
+  const mainFrame = layout.querySelector('.detail-main-img[data-gallery-index]');
+  slot.innerHTML = detailThumbsHtml(cigar, Number(mainFrame?.dataset.galleryIndex || 0));
 }
 
 function closeDetail() {
@@ -1619,7 +1781,7 @@ function activeFormProfilePhoto() {
 }
 
 function formPhotoPreviewSrc(photo = {}) {
-  return photo.dataUrl || photo.signedUrl || photo.src || '';
+  return photo.dataUrl || photoSrc(photo);
 }
 
 function getCurrentFormImageSrc() {
@@ -1880,11 +2042,14 @@ async function duplicateCigar(id) {
   closeDetail();
   openForm('', prefill);
 
-  const profilePhoto = sortPhotos(source.photos || []).find((photo) => photo.isProfile) || sortPhotos(source.photos || [])[0];
+  const profilePhoto = getProfilePhoto(source);
   if (!profilePhoto) return;
 
   try {
-    const response = await fetch(photoSrc(profilePhoto));
+    await signPaths([profilePhoto.imagePath]);
+    const src = photoSrc(profilePhoto);
+    if (!src) throw new Error('Profile photo URL is not available.');
+    const response = await fetch(src);
     const blob = await response.blob();
     await addFilesToFormPhotos([blob]);
   } catch (error) {
@@ -1967,6 +2132,16 @@ function openForm(id = '', prefill = null) {
 
   updateImageCropPreview();
   els.formModal.classList.remove('hidden');
+  if (id) loadFormPhotoUrls(id);
+}
+
+// The edit form needs every gallery photo, so sign them when the form opens.
+async function loadFormPhotoUrls(id) {
+  const paths = formPhotos.map((photo) => photo.imagePath).filter(Boolean);
+  if (!paths.length || paths.every((path) => cachedSignedUrl(path))) return;
+  await signPaths(paths);
+  const stillEditing = !els.formModal.classList.contains('hidden') && document.getElementById('cigarId').value === id;
+  if (stillEditing) updateImageCropPreview();
 }
 
 function closeForm() {
@@ -2126,10 +2301,15 @@ function openGallery(images, index, title, captions = []) {
   els.galleryModal.classList.remove('hidden');
 }
 
-function openCigarGallery(id, index = 0) {
+async function openCigarGallery(id, index = 0) {
   const cigar = cigars.find((item) => item.id === id);
-  if (!cigar || !cigar.images?.length) return;
-  openGallery(cigar.images, index, cigar.name);
+  const photos = sortPhotos(cigar?.photos || []);
+  if (!photos.length) return;
+  await signCigarPhotos(cigar);
+  const target = photos[Number(index) || 0];
+  const available = photos.filter((photo) => photoSrc(photo));
+  if (!available.length) return;
+  openGallery(available.map(photoSrc), Math.max(0, available.indexOf(target)), cigar.name);
 }
 
 function openGeneralGallery(index = 0) {
@@ -2969,7 +3149,30 @@ function attachEvents() {
     if (noteInput) updateGalleryNote(noteInput.dataset.noteId, noteInput.value.trim());
   });
 
+  // Image load/error events don't bubble, so listen in the capture phase.
+  document.addEventListener('load', (event) => {
+    const img = event.target;
+    if (!(img instanceof HTMLImageElement) || !img.classList.contains('cigar-photo')) return;
+    const frame = img.closest('.photo-loading');
+    frame?.classList.remove('photo-loading');
+    if (frame?.dataset.photoPath) imageReloads.delete(frame.dataset.photoPath);
+  }, true);
+
+  document.addEventListener('error', (event) => {
+    const img = event.target;
+    if (!(img instanceof HTMLImageElement) || !img.classList.contains('cigar-photo')) return;
+    img.closest('.photo-loading')?.classList.remove('photo-loading');
+    handlePhotoLoadError(img);
+  }, true);
+
   els.results.addEventListener('click', (event) => {
+    const retryBtn = event.target.closest('[data-retry-photo]');
+    if (retryBtn) {
+      event.stopPropagation();
+      retryPhoto(retryBtn.dataset.retryPhoto);
+      return;
+    }
+
     const galleryBtn = event.target.closest('[data-gallery-id]');
     if (galleryBtn) {
       event.stopPropagation();
@@ -2989,6 +3192,13 @@ function attachEvents() {
   });
 
   els.detailBody.addEventListener('click', (event) => {
+    const retryBtn = event.target.closest('[data-retry-photo]');
+    if (retryBtn) {
+      event.stopPropagation();
+      retryPhoto(retryBtn.dataset.retryPhoto);
+      return;
+    }
+
     const galleryBtn = event.target.closest('[data-gallery-id]');
     if (galleryBtn) {
       event.stopPropagation();
@@ -3016,7 +3226,11 @@ function attachEvents() {
       const mainFrame = els.detailBody.querySelector('.detail-main-img.photo-frame');
       const mainImg = mainFrame?.querySelector('img');
       if (mainImg) mainImg.src = thumb.dataset.src;
-      if (mainFrame) mainFrame.dataset.galleryIndex = thumb.dataset.index;
+      if (mainFrame) {
+        const cigar = cigars.find((item) => item.id === mainFrame.dataset.photoCigar);
+        mainFrame.dataset.galleryIndex = thumb.dataset.index;
+        mainFrame.dataset.photoPath = sortPhotos(cigar?.photos || [])[Number(thumb.dataset.index)]?.imagePath || '';
+      }
       els.detailBody.querySelectorAll('.detail-thumb').forEach((img) => img.classList.remove('active'));
       thumb.classList.add('active');
     }
